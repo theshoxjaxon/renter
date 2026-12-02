@@ -1,8 +1,19 @@
-# Golden Cars Rent
+# Golden Cars Rent (serversiz demo)
 
-1. `server/.env.example` dan nusxa olib, `server/.env` qiling (yoki eski `.env` faylingizni qo'ying).
-2. `npm install`
-3. 1-Terminal: `npm run server`
-4. 2-Terminal: `npm run dev`, keyin http://localhost:5173
+Butun "backend" brauzerda ishlaydi (`src/localApi.js`), ma'lumotlar `localStorage`da. Server, baza va `.env` kerak emas.
 
-Eski ma'lumotlar uchun eski `server/db.json` faylini ko'chiring. U bo'lmasa, bo'sh baza o'zi yaratiladi.
+```
+npm install
+npm run dev      # http://localhost:5173
+```
+
+## Demo kirish
+| Rol | Telefon | Parol |
+|---|---|---|
+| Admin | +998901112233 | admin123 |
+| Mijoz | +998900000001 | demo |
+
+Mashinalar `src/seed.json`dan olinadi. Admin panelda mashina qo'shish/tahrirlash, bronlarni tasdiqlash, foydalanuvchilarni boshqarish ishlaydi.
+Ma'lumotlarni tiklash: brauzerda `localStorage.removeItem("gcr_demo_db_v1")` va sahifani yangilang.
+
+Eslatma: ma'lumotlar har bir brauzerda alohida va parollar ochiq saqlanadi, shuning uchun bu faqat demo.

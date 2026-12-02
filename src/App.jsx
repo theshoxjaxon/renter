@@ -1,32 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { LANGS, setCurrentLang, t } from "./i18n.js";
+import { localApi } from "./localApi.js";
 
 const LangContext = createContext(null);
 
-// Internetda: Vercel'dagi VITE_API_URL (masalan https://server-manzili.com).
-// Kompyuterda: u bo'sh bo'lsa, sayt ochilgan hostning 4000-porti ishlatiladi
-const API = `${(import.meta.env.VITE_API_URL || (import.meta.env.DEV ? `http://${window.location.hostname}:4000` : "")).replace(/\/+$/, "")}/api`;
-
+// Serversiz demo: "API" brauzerning o'zida (src/localApi.js), ma'lumotlar localStorage'da.
 const store = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
   set: (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch { /* bloklangan */ } },
 };
 
 async function api(path, method = "GET", body) {
-  const token = store.get("token");
-  let res;
   try {
-    res = await fetch(API + path, {
-      method,
-      headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new Error(t("Serverga ulanib bo'lmadi. API ishga tushganini tekshiring"));
+    return localApi(path, method, body, store.get("token"));
+  } catch (e) {
+    throw Object.assign(new Error(t(e.message || "Xatolik")), { status: e.status });
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(t(data.error || "Xatolik")), { status: res.status });
-  return data;
 }
 
 const nf = (n) => Math.round(n).toLocaleString("ru-RU");
