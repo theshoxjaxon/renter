@@ -15,7 +15,8 @@ if (fs.existsSync(envFile)) {
 }
 const { ADMIN_PHONE, ADMIN_PASSWORD, TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_ADMIN_CODE } = process.env;
 const PORT = process.env.PORT || 4000;
-if (!ADMIN_PHONE || !ADMIN_PASSWORD) throw new Error("server/.env da ADMIN_PHONE va ADMIN_PASSWORD kerak");
+const missingEnv = ["ADMIN_PHONE", "ADMIN_PASSWORD"].filter((k) => !process.env[k]);
+if (missingEnv.length && require.main === module) throw new Error("server/.env da ADMIN_PHONE va ADMIN_PASSWORD kerak");
 
 // ---------- ma'lumotlar bazasi ----------
 // Vercelda: butun baza Upstash Redis'dagi bitta kalitda (KV_REST_API_URL/TOKEN). Lokalda: DB_FILE fayli.
@@ -265,6 +266,8 @@ async function updateRate() {
 // Har so'rovdan oldin: bazani yuklaydi, kursni (6 soatda bir) yangilaydi, Vercelda Telegram webhookni o'rnatadi
 const hookSecret = TOKEN ? crypto.createHash("sha256").update(TOKEN).digest("hex").slice(0, 32) : "";
 async function ensure() {
+  const need = [...missingEnv, ...(process.env.VERCEL && !REDIS_URL ? ["KV_REST_API_URL/KV_REST_API_TOKEN (Upstash Redis)"] : [])];
+  if (need.length) fail(503, "Server sozlanmagan. Vercelda quyidagilar kerak: " + need.join(", "));
   await load();
   botUsername = db.tg.botUsername;
   if (Date.now() - (db.settings.rateAt || 0) > 6 * 3600e3) {
