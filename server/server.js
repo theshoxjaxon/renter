@@ -18,13 +18,44 @@ const PORT = process.env.PORT || 4000;
 if (!ADMIN_PHONE || !ADMIN_PASSWORD) throw new Error("server/.env da ADMIN_PHONE va ADMIN_PASSWORD kerak");
 
 // ---------- ma'lumotlar bazasi ----------
-// hostingda DB_FILE doimiy diskdagi faylga ko'rsatadi. Fayl bo'lmasa, boshlang'ich bazadan yaratiladi
+// Vercelda: butun baza Upstash Redis'dagi bitta kalitda (KV_REST_API_URL/TOKEN). Lokalda: DB_FILE fayli.
+// ponytail: har so'rovda butun baza o'qiladi/yoziladi va bir vaqtdagi yozuvlar bir-birini bosishi mumkin;
+// trafik oshsa, bronlar/foydalanuvchilarni alohida Redis kalitlariga bo'ling.
 const DB_FILE = process.env.DB_FILE || path.join(__dirname, "db.json");
-if (!fs.existsSync(DB_FILE)) fs.copyFileSync(path.join(__dirname, "db.seed.json"), DB_FILE);
-const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+const REDIS_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const REDIS_KEY = "goldencars:db";
+const seed = () => JSON.parse(fs.readFileSync(path.join(__dirname, "db.seed.json"), "utf8"));
+async function redis(cmd) {
+  const r = await fetch(REDIS_URL, { method: "POST", headers: { Authorization: "Bearer " + REDIS_TOKEN }, body: JSON.stringify(cmd) });
+  const j = await r.json();
+  if (j.error) throw new Error("Redis: " + j.error);
+  return j.result;
+}
+let db, dirty = false;
+async function load() {
+  if (REDIS_URL) {
+    const raw = await redis(["GET", REDIS_KEY]);
+    db = raw ? JSON.parse(raw) : seed();
+  } else if (!db) {
+    if (process.env.VERCEL) throw new Error("Redis ulanmagan: Vercelda Upstash Redis integratsiyasini qo'shing");
+    if (!fs.existsSync(DB_FILE)) fs.copyFileSync(path.join(__dirname, "db.seed.json"), DB_FILE);
+    db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  }
+  db.sessions ||= {};
+  db.attempts ||= {};
+  db.tg ||= { waiting: [], support: {}, botUsername: "", hook: "" };
+  for (const [t, s] of Object.entries(db.sessions)) if (s.expires < Date.now()) delete db.sessions[t];
+}
 function save() {
+  dirty = true;
+  if (REDIS_URL) return; // so'rov oxirida flush() yozadi
   fs.writeFileSync(DB_FILE + ".tmp", JSON.stringify(db, null, 2));
   fs.renameSync(DB_FILE + ".tmp", DB_FILE);
+}
+async function flush() {
+  if (REDIS_URL && dirty) await redis(["SET", REDIS_KEY, JSON.stringify(db)]);
+  dirty = false;
 }
 const newId = () => crypto.randomBytes(8).toString("hex");
 const now = () => new Date().toISOString();
@@ -42,8 +73,15 @@ const checkPassword = (password, stored) => same(hashPassword(password, stored.s
 const publicUser = ({ passwordHash, ...u }) => u;
 
 // ---------- sessiya va urinishlar cheklovi ----------
-const sessions = new Map();
-const attempts = new Map();
+// Map'ga o'xshash o'ramalar: ma'lumot bazada turadi, shuning uchun serverless chaqiruvlar orasida saqlanadi
+const store = (key) => ({
+  get: (k) => db[key][k],
+  set: (k, v) => { db[key][k] = v; save(); },
+  delete: (k) => { delete db[key][k]; save(); },
+  [Symbol.iterator]: () => Object.entries(db[key])[Symbol.iterator](),
+});
+const sessions = store("sessions");
+const attempts = store("attempts");
 const WEEK = 7 * 864e5;
 function createSession(userId) {
   const token = crypto.randomBytes(32).toString("hex");
@@ -107,8 +145,15 @@ const keyboard = {
   resize_keyboard: true, // tugmalar ixcham ko'rinadi
   is_persistent: true,
 };
-const waitingForAdmin = new Set(); // adminga xabar yozayotganlar
-const supportChats = new Map(); // admindagi xabar id -> mijoz chat id
+const waitingForAdmin = { // adminga xabar yozayotganlar
+  has: (c) => db.tg.waiting.includes(c),
+  add: (c) => { if (!db.tg.waiting.includes(c)) db.tg.waiting.push(c); save(); },
+  delete: (c) => { db.tg.waiting = db.tg.waiting.filter((x) => x !== c); save(); },
+};
+const supportChats = { // admindagi xabar id -> mijoz chat id
+  get: (id) => db.tg.support[id],
+  set: (id, chat) => { db.tg.support[id] = chat; save(); },
+};
 
 // olib ketish joyi xaritasi (admin botga joylashuv yuborib o'rnatadi)
 const sendPickupMap = (chat) => db.settings.pickupLocation && tg("sendLocation", { chat_id: chat, ...db.settings.pickupLocation });
@@ -184,9 +229,10 @@ async function handleMessage(msg) {
   if (!booking.delivery) return sendPickupMap(chat);
 }
 async function startBot() {
+  await load();
   const me = await tg("getMe");
   if (!me?.ok) return console.log("⚠️  Telegram bot ulanmadi: " + (me?.description || "internet yoki tokenni tekshiring") + ". 30 soniyadan keyin qayta urinaman."), setTimeout(startBot, 30000);
-  botUsername = me.result.username;
+  botUsername = db.tg.botUsername = me.result.username;
   console.log("🤖 Bot ulandi: @" + botUsername);
   let offset = 0, broken = false;
   for (;;) {
@@ -210,16 +256,44 @@ async function startBot() {
 // ---------- dollar kursi (Markaziy bank) ----------
 async function updateRate() {
   try {
-    const r = await fetch("https://cbu.uz/uz/arkhiv-kursov-valyut/json/USD/", { signal: AbortSignal.timeout(10000) });
+    const r = await fetch("https://cbu.uz/uz/arkhiv-kursov-valyut/json/USD/", { signal: AbortSignal.timeout(4000) });
     const rate = Number((await r.json())[0].Rate);
     if (rate > 0) { db.settings.usdRate = rate; save(); }
   } catch { /* oxirgi saqlangan kurs ishlatiladi */ }
+}
+
+// Har so'rovdan oldin: bazani yuklaydi, kursni (6 soatda bir) yangilaydi, Vercelda Telegram webhookni o'rnatadi
+const hookSecret = TOKEN ? crypto.createHash("sha256").update(TOKEN).digest("hex").slice(0, 32) : "";
+async function ensure() {
+  await load();
+  botUsername = db.tg.botUsername;
+  if (Date.now() - (db.settings.rateAt || 0) > 6 * 3600e3) {
+    db.settings.rateAt = Date.now();
+    save();
+    await updateRate();
+  }
+  if (!TOKEN || !process.env.VERCEL) return; // lokalda bot startBot() orqali ishlaydi
+  if (!botUsername) {
+    const me = await tg("getMe");
+    if (me?.ok) { botUsername = db.tg.botUsername = me.result.username; save(); }
+  }
+  const host = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  if (host && db.tg.hook !== host) {
+    const r = await tg("setWebhook", { url: `https://${host}/api/telegram`, secret_token: hookSecret, allowed_updates: ["message"] });
+    if (r?.ok) { db.tg.hook = host; save(); }
+  }
 }
 
 // ---------- API yo'llari ----------
 const routes = [];
 const route = (method, pattern, access, handler) =>
   routes.push({ method, re: new RegExp("^" + pattern.replace(/:id/g, "([\\w-]+)") + "$"), access, handler });
+
+route("POST", "/api/telegram", "public", async ({ body, headers }) => {
+  if (!TOKEN || !same(headers["x-telegram-bot-api-secret-token"] || "", hookSecret)) fail(403, "Ruxsat yo'q");
+  try { await handleMessage(body.message); } catch (e) { console.error(e.message); }
+  return { ok: true };
+});
 
 route("GET", "/api/cars", "public", () => ({
   cars: db.cars,
@@ -474,6 +548,11 @@ route("POST", "/api/admin/notifications/read", "admin", () => {
 
 // ---------- server ----------
 function readBody(req) {
+  // Vercel so'rovni o'zi o'qib req.body'ga qo'yadi; lokalda oqimdan o'qiymiz
+  if (process.env.VERCEL) {
+    const b = typeof req.body === "string" ? (req.body ? JSON.parse(req.body) : {}) : req.body;
+    return Promise.resolve(b && typeof b === "object" ? b : {});
+  }
   return new Promise((resolve, reject) => {
     let data = "";
     req.on("data", (c) => {
@@ -489,7 +568,7 @@ function readBody(req) {
   });
 }
 
-http.createServer(async (req, res) => {
+async function handle(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
@@ -499,6 +578,7 @@ http.createServer(async (req, res) => {
   };
   if (req.method === "OPTIONS") return send(200, {});
   try {
+    await ensure();
     const url = req.url.split("?")[0];
     let match, found;
     for (const r of routes) if (r.method === req.method && (match = url.match(r.re))) { found = r; break; }
@@ -514,14 +594,21 @@ http.createServer(async (req, res) => {
       if (found.access === "user" && (user.role !== "user" || user.status !== "approved" || user.mustChange)) fail(403, "Admin ruxsati kerak");
     }
     const body = ["POST", "PATCH"].includes(req.method) ? await readBody(req) : {};
-    send(200, found.handler({ body, user, token, params: match.slice(1), ip: req.socket.remoteAddress }));
+    const ip = (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress;
+    const result = await found.handler({ body, user, token, params: match.slice(1), ip, headers: req.headers });
+    await flush();
+    send(200, result);
   } catch (e) {
     if (!(e instanceof ApiError)) console.error(e);
+    try { await flush(); } catch (e2) { console.error(e2); } // masalan, noto'g'ri parol urinishlari ham saqlansin
     send(e.status || 500, { error: e instanceof ApiError ? e.message : "Server xatosi" });
   }
-}).listen(PORT, () => {
-  console.log(`✅ API: http://localhost:${PORT}/api/cars`);
-  updateRate();
-  setInterval(updateRate, 6 * 3600e3);
-  startBot();
-});
+}
+
+module.exports = handle;
+if (require.main === module) {
+  http.createServer(handle).listen(PORT, () => {
+    console.log(`✅ API: http://localhost:${PORT}/api/cars`);
+    startBot();
+  });
+}

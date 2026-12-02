@@ -5,7 +5,7 @@ const LangContext = createContext(null);
 
 // Internetda: Vercel'dagi VITE_API_URL (masalan https://server-manzili.com).
 // Kompyuterda: u bo'sh bo'lsa, sayt ochilgan hostning 4000-porti ishlatiladi
-const API = `${(import.meta.env.VITE_API_URL || `http://${window.location.hostname}:4000`).replace(/\/+$/, "")}/api`;
+const API = `${(import.meta.env.VITE_API_URL || (import.meta.env.DEV ? `http://${window.location.hostname}:4000` : "")).replace(/\/+$/, "")}/api`;
 
 const store = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
